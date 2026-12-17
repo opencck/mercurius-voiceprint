@@ -1,0 +1,44 @@
+[package]
+name = "mercurius-voiceprint"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Voices on this host on the CPU: who speaks when (NVIDIA Nemotron-3 Diarization) and whose voice it is (speaker embeddings), for recordings and a live stream"
+repository = "https://github.com/opencck/mercurius-voiceprint"
+publish = false
+
+[features]
+# The real models (parakeet-rs Sortformer and a speaker embedding model on ONNX Runtime). Off in CI: the tests run on
+# stand-in models and download nothing.
+default = ["model"]
+model = ["dep:parakeet-rs", "dep:ureq", "dep:sha2", "dep:ndarray"]
+
+[dependencies]
+parakeet-rs = { version = "=0.5.0", optional = true, features = ["sortformer"] }
+ndarray = { version = "0.17", optional = true }
+ureq = { version = "2.12", optional = true }
+sha2 = { version = "0.10", optional = true }
+realfft = "3"
+axum = { version = "0.8", features = ["ws", "multipart"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "net"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+symphonia = { version = "0.5", features = ["mp3", "aac", "isomp4", "alac"] }
+audiopus = "0.2"
+subtle = "2.6"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+
+[dev-dependencies]
+tokio-tungstenite = "0.26"
+futures-util = "0.3"
+
+[[example]]
+name = "embed_files"
+required-features = ["model"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
