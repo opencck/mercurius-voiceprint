@@ -27,6 +27,8 @@ pub const MODULE: &str = "voiceprint";
 pub const MAX_CHUNK_BYTES: usize = 4 * 16_000 * 2;
 /// The longest text message: the start of a stream with the known voices.
 pub const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
+/// The most text one known voice takes in a request: an id and 192 numbers.
+const KNOWN_BYTES: usize = 4096;
 
 pub fn router(service: Arc<Service>) -> Router {
     let limit = service.settings().max_bytes + MAX_TEXT_BYTES; // the form around the file
@@ -196,6 +198,9 @@ async fn read_form(mut form: Multipart, service: &Service) -> Result<Form, Respo
             }
             "speakers" => {
                 let text = field.text().await.map_err(|_| bad("a broken form"))?;
+                if text.len() > service.settings().max_known * KNOWN_BYTES {
+                    return Err(bad("the known voices are over the limit"));
+                }
                 if !text.trim().is_empty() {
                     known = voices::parse_known(&text, service.settings().max_known)
                         .map_err(|m| bad(&m))?;
@@ -221,13 +226,18 @@ async fn diarize(
     if let Some(r) = length_checked(&service, &headers) {
         return r;
     }
+    // the queue first: a request that would be refused does not get its body read
+    let ticket = match service.ticket() {
+        Ok(t) => t,
+        Err(r) => return refusal(r, &service),
+    };
     let form = match read_form(form, &service).await {
         Ok(f) => f,
         Err(r) => return r,
     };
     let started = Instant::now();
     let known = form.known.len();
-    match service.diarize(form.file, form.known).await {
+    match service.diarize(ticket, form.file, form.known).await {
         Ok((segments, seconds)) => {
             let speakers = segments.iter().map(|s| s.speaker + 1).max().unwrap_or(0);
             let named = segments
@@ -262,11 +272,15 @@ async fn embed(
     if let Some(r) = length_checked(&service, &headers) {
         return r;
     }
+    let ticket = match service.ticket() {
+        Ok(t) => t,
+        Err(r) => return refusal(r, &service),
+    };
     let form = match read_form(form, &service).await {
         Ok(f) => f,
         Err(r) => return r,
     };
-    match service.embed(form.file).await {
+    match service.embed(ticket, form.file).await {
         Ok((vector, seconds)) => {
             tracing::info!(seconds = format!("{seconds:.1}"), "voiceprint taken");
             axum::Json(json!({"vector": vector, "dimension": vector.len(), "speech": seconds}))
@@ -292,6 +306,11 @@ async fn stream(
     ws.max_message_size(MAX_TEXT_BYTES)
         .max_frame_size(MAX_TEXT_BYTES)
         .on_upgrade(move |socket| voices_of(socket, service, held))
+}
+
+/// The longest a stream may stay open: its sound limit, half again for pauses, and half a minute.
+pub fn wall(stream_seconds: u64) -> Duration {
+    Duration::from_secs(stream_seconds + stream_seconds / 2 + 30)
 }
 
 /// Close codes of the stream.
@@ -343,6 +362,9 @@ async fn voices_of(mut socket: WebSocket, service: Arc<Service>, held: Held) {
     let idle = Duration::from_secs(settings.idle);
     let limit = settings.stream_seconds as f32;
     let started = Instant::now();
+    // the diarizer is held at most this long, whatever the client sends; pings do not count as speech
+    let until = started + wall(settings.stream_seconds);
+    let mut spoke = started;
     let embedder = match service.stream_embedder() {
         Ok(e) => e,
         Err(_) => return finish(socket, close::FAILED, Some("the models are not ready")).await,
@@ -357,11 +379,24 @@ async fn voices_of(mut socket: WebSocket, service: Arc<Service>, held: Held) {
     };
     let (mut began, mut events_sent) = (false, 0usize);
     loop {
-        let message = match tokio::time::timeout(idle, socket.recv()).await {
+        let now = Instant::now();
+        if now >= until {
+            return finish(socket, close::TOO_LONG, Some("the stream is open too long")).await;
+        }
+        let wait = (spoke + idle)
+            .saturating_duration_since(now)
+            .min(until - now);
+        let message = match tokio::time::timeout(wait, socket.recv()).await {
+            Err(_) if Instant::now() >= until => {
+                return finish(socket, close::TOO_LONG, Some("the stream is open too long")).await;
+            }
             Err(_) => return finish(socket, close::IDLE, Some("the client is silent")).await,
             Ok(None) | Ok(Some(Err(_))) => return,
             Ok(Some(Ok(m))) => m,
         };
+        if matches!(message, Message::Text(_) | Message::Binary(_)) {
+            spoke = Instant::now();
+        }
         let samples = match message {
             Message::Text(text) => {
                 let Ok(v) = serde_json::from_str::<Value>(text.as_str()) else {
@@ -371,7 +406,7 @@ async fn voices_of(mut socket: WebSocket, service: Arc<Service>, held: Held) {
                     Some("start") if !began => {
                         began = true;
                         if let Some(list) = v.get("speakers").filter(|l| !l.is_null()) {
-                            match voices::parse_known(&list.to_string(), settings.max_known) {
+                            match voices::parse_known_value(list.clone(), settings.max_known) {
                                 Ok(known) => stream.know(known),
                                 Err(m) => return finish(socket, close::BROKEN, Some(&m)).await,
                             }
@@ -384,6 +419,9 @@ async fn voices_of(mut socket: WebSocket, service: Arc<Service>, held: Held) {
             }
             Message::Binary(bytes) => {
                 began = true;
+                if bytes.len() < 2 {
+                    return finish(socket, close::BROKEN, Some("a message holds no sound")).await;
+                }
                 if bytes.len() > MAX_CHUNK_BYTES {
                     return finish(
                         socket,

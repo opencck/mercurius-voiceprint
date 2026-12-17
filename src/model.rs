@@ -19,7 +19,7 @@ use parakeet_rs::sortformer::{DiarizationConfig, Sortformer, SpeakerSegment, Str
 use sha2::{Digest, Sha256};
 
 use crate::config::{DIARIZATION, DIMENSION, EMBEDDING, Latency, ModelFile, Settings};
-use crate::engine::{Diarizer, Embedder, EngineError, Segment};
+use crate::engine::{Diarizer, Embedder, EngineError, Segment, TIMED_OUT};
 use crate::fbank::{BINS, Fbank};
 use crate::service::Models;
 
@@ -71,11 +71,15 @@ pub fn load(settings: &Settings) -> Result<Models, String> {
 fn fetch(file: &ModelFile, dir: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|e| format!("models dir: {e}"))?;
     let path = dir.join(file.name);
+    // a file kept from an earlier start is checked again: a changed volume is not trusted
     if fs::metadata(&path)
         .map(|m| m.len() == file.size)
         .unwrap_or(false)
     {
-        return Ok(path);
+        if sha256_of(&path)? == file.sha256 {
+            return Ok(path);
+        }
+        tracing::warn!(file = %file.name, "a kept model file differs from the pinned one, downloading again");
     }
     let name = file.name;
     tracing::info!(file = %name, bytes = file.size, "downloading a model");
@@ -114,6 +118,44 @@ fn fetch(file: &ModelFile, dir: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+fn sha256_of(path: &Path) -> Result<String, String> {
+    let mut f = fs::File::open(path).map_err(|e| format!("read model: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("read model: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// A file is fed to the model a minute at a time: the deadline is checked between the pieces, and the model's own
+/// state (its cache of voices) keeps the numbers of voices across them.
+const PIECE_SAMPLES: usize = 60 * 16_000;
+
+/// Stretches of one voice that touch, split by the model's windows, joined again.
+fn join(mut found: Vec<Segment>) -> Vec<Segment> {
+    found.sort_by(|a, b| {
+        (a.speaker, a.start)
+            .partial_cmp(&(b.speaker, b.start))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut out: Vec<Segment> = Vec::new();
+    for s in found {
+        match out.last_mut() {
+            Some(last) if last.speaker == s.speaker && s.start - last.end <= 0.02 => {
+                last.end = last.end.max(s.end);
+            }
+            _ => out.push(s),
+        }
+    }
+    out.sort_by(|a, b| a.start.total_cmp(&b.start));
+    out
+}
+
 struct Nemotron {
     model: Sortformer,
     stream_profile: StreamingProfile,
@@ -132,17 +174,24 @@ fn segments(found: Vec<SpeakerSegment>) -> Vec<Segment> {
 }
 
 impl Diarizer for Nemotron {
-    fn diarize(&mut self, samples: &[f32]) -> Result<Vec<Segment>, EngineError> {
+    fn diarize(
+        &mut self,
+        samples: &[f32],
+        deadline: std::time::Instant,
+    ) -> Result<Vec<Segment>, EngineError> {
+        // a new profile resets the state of whatever this model did before
         self.model
             .set_profile(StreamingProfile::offline())
             .map_err(failed)?;
-        let found = self
-            .model
-            .diarize(samples.to_vec(), crate::audio::RATE, 1)
-            .map_err(failed)?;
-        let mut out = segments(found);
-        out.sort_by(|a, b| a.start.total_cmp(&b.start));
-        Ok(out)
+        let mut found = Vec::new();
+        for piece in samples.chunks(PIECE_SAMPLES) {
+            if std::time::Instant::now() > deadline {
+                return Err(EngineError(TIMED_OUT.into()));
+            }
+            found.extend(self.model.feed(piece).map_err(failed)?);
+        }
+        found.extend(self.model.flush().map_err(failed)?);
+        Ok(join(segments(found)))
     }
 
     fn open(&mut self) -> Result<(), EngineError> {

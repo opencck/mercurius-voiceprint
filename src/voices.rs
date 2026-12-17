@@ -47,7 +47,17 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
 /// Known voices from JSON `[{"id": "...", "vector": [...]}]`: at most `max`, ids of 1–64 letters, digits, `-`, `_`,
 /// `.` or `:` without repeats, vectors of the model's size with finite numbers. The message never quotes the input.
 pub fn parse_known(json: &str, max: usize) -> Result<Vec<Known>, String> {
-    let raw: Vec<RawKnown> = serde_json::from_str(json)
+    let value: serde_json::Value = serde_json::from_str(json)
+        .map_err(|_| "speakers must be a list of {id, vector}".to_string())?;
+    parse_known_value(value, max)
+}
+
+/// The same from JSON already read (the start of a stream); the count is checked before the voices are read.
+pub fn parse_known_value(value: serde_json::Value, max: usize) -> Result<Vec<Known>, String> {
+    if value.as_array().is_some_and(|a| a.len() > max) {
+        return Err(format!("at most {max} known voices in one request"));
+    }
+    let raw: Vec<RawKnown> = serde_json::from_value(value)
         .map_err(|_| "speakers must be a list of {id, vector}".to_string())?;
     if raw.len() > max {
         return Err(format!("at most {max} known voices in one request"));

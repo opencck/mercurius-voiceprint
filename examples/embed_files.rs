@@ -19,7 +19,7 @@ fn main() {
     let models = mercurius_voiceprint::model::load(&settings).expect("models");
     for path in &args[1..] {
         let data = std::fs::read(path).expect("read");
-        let samples = mercurius_voiceprint::audio::decode(data, 600).expect("decode");
+        let samples = mercurius_voiceprint::audio::decode(data, 600, None).expect("decode");
         let v = models.embedder.embed(&samples).expect("embed");
         println!("{}", serde_json::json!({"path": path, "vector": v}));
     }

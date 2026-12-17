@@ -16,6 +16,9 @@ pub struct Segment {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineError(pub String);
 
+/// The error of work that ran past its deadline.
+pub const TIMED_OUT: &str = "timed out";
+
 impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -25,8 +28,12 @@ impl fmt::Display for EngineError {
 /// One diarization model with its own state: a whole sound, or a stream fed piece by piece. Calls come from blocking
 /// threads; one holder at a time.
 pub trait Diarizer: Send {
-    /// The whole sound (mono, 16 kHz).
-    fn diarize(&mut self, samples: &[f32]) -> Result<Vec<Segment>, EngineError>;
+    /// The whole sound (mono, 16 kHz), in pieces with the deadline checked between them ([`TIMED_OUT`] past it).
+    fn diarize(
+        &mut self,
+        samples: &[f32],
+        deadline: std::time::Instant,
+    ) -> Result<Vec<Segment>, EngineError>;
     /// Forgets the previous stream and starts a new one.
     fn open(&mut self) -> Result<(), EngineError>;
     /// More sound of the stream: the segments that became known, times from the start of the stream.
@@ -87,7 +94,14 @@ impl StandInDiarizer {
 }
 
 impl Diarizer for StandInDiarizer {
-    fn diarize(&mut self, samples: &[f32]) -> Result<Vec<Segment>, EngineError> {
+    fn diarize(
+        &mut self,
+        samples: &[f32],
+        deadline: std::time::Instant,
+    ) -> Result<Vec<Segment>, EngineError> {
+        if std::time::Instant::now() > deadline {
+            return Err(EngineError(TIMED_OUT.into()));
+        }
         if self.fail {
             return Err(EngineError("boom".into()));
         }

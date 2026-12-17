@@ -13,7 +13,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::audio::{self, AudioError};
 use crate::config::Settings;
-use crate::engine::{Diarizer, Embedder, EngineError, Segment};
+use crate::engine::{Diarizer, Embedder, EngineError, Segment, TIMED_OUT};
 use crate::voices::{self, Known, SampleRefusal};
 
 /// The loaded models: diarizers for the pool and the shared embedder.
@@ -172,20 +172,25 @@ impl Service {
         self.take(place)
     }
 
-    /// Runs `work` on a blocking thread with a diarizer, after waiting in the bounded queue; the file is decoded there.
+    /// A place in the queue of files, taken before the file is read: refused at once when the queue is full.
+    pub fn ticket(&self) -> Result<OwnedSemaphorePermit, Refusal> {
+        self.embedder()?;
+        self.waiting
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Refusal::Busy)
+    }
+
+    /// Runs `work` on a blocking thread with a diarizer once the file's turn comes; the file is decoded there.
     async fn with_file<T: Send + 'static>(
         self: &Arc<Self>,
+        ticket: OwnedSemaphorePermit,
         data: Vec<u8>,
         work: impl FnOnce(&mut dyn Diarizer, &dyn Embedder, Vec<f32>, Instant) -> Result<T, Refusal>
         + Send
         + 'static,
     ) -> Result<T, Refusal> {
         let embedder = self.embedder()?;
-        let ticket = self
-            .waiting
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Refusal::Busy)?;
         let place = self
             .places
             .clone()
@@ -194,11 +199,18 @@ impl Service {
             .map_err(|_| Refusal::Busy)?;
         let mut held = self.take(place)?;
         let timeout = self.settings.timeout;
-        let max_seconds = timeout.saturating_mul(10).min(4 * 3600);
+        // the models hear many times faster than speech; the bound keeps the decoded sound within memory
+        let max_seconds = timeout.saturating_mul(4).min(4 * 3600);
         let deadline = Instant::now() + Duration::from_secs(timeout);
         tokio::task::spawn_blocking(move || {
             let _ticket = ticket;
-            let samples = audio::decode(data, max_seconds).map_err(Refusal::Audio)?;
+            let samples = audio::decode(data, max_seconds, Some(deadline)).map_err(|e| {
+                if e.0 == audio::TIMED_OUT {
+                    Refusal::TimedOut(timeout)
+                } else {
+                    Refusal::Audio(e)
+                }
+            })?;
             work(held.diarizer(), embedder.as_ref(), samples, deadline)
         })
         .await
@@ -209,44 +221,65 @@ impl Service {
     /// sound in seconds.
     pub async fn diarize(
         self: &Arc<Self>,
+        ticket: OwnedSemaphorePermit,
         data: Vec<u8>,
         known: Vec<Known>,
     ) -> Result<(Vec<Labelled>, f32), Refusal> {
         let threshold = self.settings.threshold;
         let timeout = self.settings.timeout;
-        self.with_file(data, move |diarizer, embedder, samples, deadline| {
-            let segments = diarizer.diarize(&samples).map_err(failed)?;
-            if Instant::now() > deadline {
-                return Err(Refusal::TimedOut(timeout));
-            }
-            let names = if known.is_empty() {
-                HashMap::new()
-            } else {
-                name_voices(embedder, &samples, &segments, &known, threshold)?
-            };
-            Ok((
-                label(&segments, &names),
-                samples.len() as f32 / audio::RATE as f32,
-            ))
-        })
+        self.with_file(
+            ticket,
+            data,
+            move |diarizer, embedder, samples, deadline| {
+                let segments = diarizer
+                    .diarize(&samples, deadline)
+                    .map_err(|e| timed(e, timeout))?;
+                if Instant::now() > deadline {
+                    return Err(Refusal::TimedOut(timeout));
+                }
+                let names = if known.is_empty() {
+                    HashMap::new()
+                } else {
+                    name_voices(embedder, &samples, &segments, &known, threshold)?
+                };
+                Ok((
+                    label(&segments, &names),
+                    samples.len() as f32 / audio::RATE as f32,
+                ))
+            },
+        )
         .await
     }
 
     /// The voiceprint of a sample of one voice, with the seconds of its speech; refused with a reason when the
     /// sample has no speech, too little of it, or more than one voice.
-    pub async fn embed(self: &Arc<Self>, data: Vec<u8>) -> Result<(Vec<f32>, f32), Refusal> {
+    pub async fn embed(
+        self: &Arc<Self>,
+        ticket: OwnedSemaphorePermit,
+        data: Vec<u8>,
+    ) -> Result<(Vec<f32>, f32), Refusal> {
         let least = self.settings.sample_seconds;
-        self.with_file(data, move |diarizer, embedder, samples, _| {
-            let segments = diarizer.diarize(&samples).map_err(failed)?;
-            let voice = voices::sample_voice(&segments, least).map_err(Refusal::Sample)?;
-            let speech = voices::speech_of(&samples, &segments, voice, PRINT_SECONDS);
-            let seconds = speech.len() as f32 / audio::RATE as f32;
-            if seconds < least {
-                return Err(Refusal::Sample(SampleRefusal::TooShort));
-            }
-            let v = embedder.embed(&speech).map_err(failed)?;
-            Ok((v, seconds))
-        })
+        let timeout = self.settings.timeout;
+        self.with_file(
+            ticket,
+            data,
+            move |diarizer, embedder, samples, deadline| {
+                let segments = diarizer
+                    .diarize(&samples, deadline)
+                    .map_err(|e| timed(e, timeout))?;
+                if Instant::now() > deadline {
+                    return Err(Refusal::TimedOut(timeout));
+                }
+                let voice = voices::sample_voice(&segments, least).map_err(Refusal::Sample)?;
+                let speech = voices::speech_of(&samples, &segments, voice, PRINT_SECONDS);
+                let seconds = speech.len() as f32 / audio::RATE as f32;
+                if seconds < least {
+                    return Err(Refusal::Sample(SampleRefusal::TooShort));
+                }
+                let v = embedder.embed(&speech).map_err(failed)?;
+                Ok((v, seconds))
+            },
+        )
         .await
     }
 
@@ -258,6 +291,14 @@ impl Service {
 
 fn failed(e: EngineError) -> Refusal {
     Refusal::Failed(e.0)
+}
+
+fn timed(e: EngineError, timeout: u64) -> Refusal {
+    if e.0 == TIMED_OUT {
+        Refusal::TimedOut(timeout)
+    } else {
+        failed(e)
+    }
 }
 
 /// Prints of every voice (from its own speech, if long enough) matched against the known ones.
@@ -342,10 +383,7 @@ mod tests {
     #[tokio::test]
     async fn not_ready_until_loaded() {
         let s = Service::new(settings(&[]));
-        assert_eq!(
-            s.diarize(two_voices(1, 1), vec![]).await.unwrap_err(),
-            Refusal::NotReady
-        );
+        assert!(matches!(s.ticket(), Err(Refusal::NotReady)));
         assert!(matches!(s.place(), Err(Refusal::NotReady)));
     }
 
@@ -356,7 +394,10 @@ mod tests {
             id: "boris".into(),
             vector: print(0.0, 1.0),
         }];
-        let (segments, seconds) = s.diarize(two_voices(2, 3), known).await.unwrap();
+        let (segments, seconds) = s
+            .diarize(s.ticket().unwrap(), two_voices(2, 3), known)
+            .await
+            .unwrap();
         assert_eq!(seconds, 6.0);
         assert_eq!(segments.len(), 2);
         assert_eq!(
@@ -376,21 +417,23 @@ mod tests {
     async fn samples_give_prints_or_reasons() {
         let s = ready(&[], 1);
         let one = crate::audio::tests_support::wav(&vec![3000i16; 16_000 * 5], 16_000);
-        let (v, seconds) = s.embed(one).await.unwrap();
+        let (v, seconds) = s.embed(s.ticket().unwrap(), one).await.unwrap();
         assert_eq!(seconds, 5.0);
         assert!((voices::cosine(&v, &print(1.0, 0.0)) - 1.0).abs() < 1e-6);
         assert_eq!(
-            s.embed(two_voices(5, 5)).await.unwrap_err(),
+            s.embed(s.ticket().unwrap(), two_voices(5, 5))
+                .await
+                .unwrap_err(),
             Refusal::Sample(SampleRefusal::SeveralVoices)
         );
         let short = crate::audio::tests_support::wav(&vec![3000i16; 16_000 * 2], 16_000);
         assert_eq!(
-            s.embed(short).await.unwrap_err(),
+            s.embed(s.ticket().unwrap(), short).await.unwrap_err(),
             Refusal::Sample(SampleRefusal::TooShort)
         );
         let silent = crate::audio::tests_support::wav(&vec![0i16; 16_000 * 5], 16_000);
         assert_eq!(
-            s.embed(silent).await.unwrap_err(),
+            s.embed(s.ticket().unwrap(), silent).await.unwrap_err(),
             Refusal::Sample(SampleRefusal::NoSpeech)
         );
     }
@@ -410,12 +453,12 @@ mod tests {
         let held = s.place().unwrap();
         // the only place is taken and the queue has no room beyond the one place: refused at once
         let s2 = s.clone();
-        let waiting = tokio::spawn(async move { s2.diarize(two_voices(1, 1), vec![]).await });
+        let waiting = tokio::spawn(async move {
+            let ticket = s2.ticket().unwrap();
+            s2.diarize(ticket, two_voices(1, 1), vec![]).await
+        });
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(
-            s.diarize(two_voices(1, 1), vec![]).await.unwrap_err(),
-            Refusal::Busy
-        );
+        assert!(matches!(s.ticket(), Err(Refusal::Busy)));
         drop(held);
         assert!(waiting.await.unwrap().is_ok());
     }
