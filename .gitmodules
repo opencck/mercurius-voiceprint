@@ -1,0 +1,4 @@
+[submodule "references/coro"]
+	path = references/coro
+	url = https://github.com/collectiveai-team/coro
+	shallow = true
